@@ -12,7 +12,10 @@ const { randomUUID } = require('crypto');
 // ── Géolocalisation bureau ──
 const BUREAU_LAT   =  5.344125;
 const BUREAU_LNG   = -4.010596;
-const BUREAU_RAYON = 50; // mètres
+const BUREAU_RAYON = 25; // mètres (synchroniser avec BUREAU_RAYON_C dans public/badge.html)
+// Marge maximale accordée pour l'imprécision du GPS (données mobiles, intérieur) : on accepte si
+// distance - min(précision, MARGE_PRECISION_MAX) <= BUREAU_RAYON
+const MARGE_PRECISION_MAX = 20; // mètres (synchroniser avec MARGE_PRECISION_MAX_C dans public/badge.html)
 
 // ── Horaires de travail ──
 const HEURE_DEBUT  = 9;  // 09h
@@ -144,6 +147,28 @@ async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_justif_date  ON justifications_manuelles(date);
   `);
 
+  // Traçabilité des badgeages : position GPS + journal de toutes les tentatives (réussies ou refusées)
+  await pool.query(`
+    ALTER TABLE pointages ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
+    ALTER TABLE pointages ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION;
+    ALTER TABLE pointages ADD COLUMN IF NOT EXISTS precision_m DOUBLE PRECISION;
+    CREATE TABLE IF NOT EXISTS tentatives_badge (
+      id           SERIAL PRIMARY KEY,
+      agent_id     TEXT,
+      type_demande TEXT,
+      resultat     TEXT,
+      detail       TEXT,
+      lat          DOUBLE PRECISION,
+      lng          DOUBLE PRECISION,
+      precision_m  DOUBLE PRECISION,
+      distance_m   DOUBLE PRECISION,
+      ip           TEXT,
+      user_agent   TEXT,
+      created_at   TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_tentatives_agent ON tentatives_badge(agent_id, created_at);
+  `).catch(e => console.error('Migration tentatives_badge :', e.message));
+
   // Migration : fusionner agents en double (BO006→BO05, BO016→BO09)
   await pool.query(`
     UPDATE demandes  SET agent_id='BO05', nom='Candide FOTIENHORO'                          WHERE agent_id='BO006';
@@ -241,9 +266,9 @@ else webpush.setVapidDetails('mailto:alloko@colibri.africa', VAPID_PUBLIC, VAPID
 
 // ── Rate limiting (in-memory) ──
 const _rateLimits = new Map();
-function rateLimit(max, windowMs) {
+function rateLimit(max, windowMs, keyFn = req => req.ip) {
   return (req, res, next) => {
-    const key = req.ip;
+    const key = keyFn(req);
     const now = Date.now();
     const hits = (_rateLimits.get(key) || []).filter(t => t > now - windowMs);
     hits.push(now);
@@ -389,32 +414,49 @@ app.get('/api/stats', async (req, res) => {
 app.get('/api/statut-jour/:agentId', async (req, res) => {
   const today = new Date().toLocaleDateString('fr-FR');
   const { rows } = await pool.query(
-    'SELECT type FROM pointages WHERE agent_id = $1 AND date = $2',
+    'SELECT type, heure FROM pointages WHERE agent_id = $1 AND date = $2',
     [req.params.agentId.toUpperCase(), today]
   );
+  res.set('Cache-Control', 'no-store');
+  const e = rows.find(p => p.type === 'entree');
   res.json({
-    aEntree: rows.some(p => p.type === 'entree'),
-    aSortie: rows.some(p => p.type === 'sortie')
+    aEntree: !!e,
+    aSortie: rows.some(p => p.type === 'sortie'),
+    heureEntree: e ? e.heure : null
   });
 });
 
 // ── Badgeage ──
-app.post('/api/badger', rateLimit(10, 60_000), async (req, res) => {
+// Limite par agent (et non par IP) : tous les téléphones sur le WiFi du bureau partagent la même IP publique,
+// une limite par IP bloquait les badgeages à l'heure d'arrivée (au-delà de 10 badgeages par minute).
+app.post('/api/badger', rateLimit(6, 60_000, req => 'badge:' + String((req.body && req.body.agentId) || req.ip).toUpperCase()), async (req, res) => {
   const { agentId, photo, source } = req.body;
-  if (!agentId) return res.status(400).json({ erreur: 'ID agent manquant' });
+  if (!agentId) return res.status(400).json({ ok: false, erreur: 'ID agent manquant' });
+  const typeDemande = req.body.type === 'sortie' ? 'sortie' : (req.body.type === 'entree' ? 'entree' : null);
+  const precision = req.body.accuracy != null && !isNaN(parseFloat(req.body.accuracy)) ? parseFloat(req.body.accuracy) : null;
+  const journal = (resultat, detail, distance) => pool.query(
+    `INSERT INTO tentatives_badge (agent_id, type_demande, resultat, detail, lat, lng, precision_m, distance_m, ip, user_agent)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [String(agentId).toUpperCase(), typeDemande, resultat, detail || null,
+     req.body.lat != null ? parseFloat(req.body.lat) : null, req.body.lng != null ? parseFloat(req.body.lng) : null,
+     precision, distance != null ? Math.round(distance) : null, req.ip, (req.get('user-agent') || '').slice(0, 300)]
+  ).catch(() => {});
 
   // Validation géolocalisation
   const { lat, lng } = req.body;
   if (lat == null || lng == null) {
+    journal('refus_geo_absente');
     return res.status(403).json({
       erreur: 'Localisation requise. Activez le GPS et autorisez la localisation.',
       geoRequired: true
     });
   }
   const distance = distanceMetres(parseFloat(lat), parseFloat(lng), BUREAU_LAT, BUREAU_LNG);
-  if (distance > BUREAU_RAYON) {
+  const marge = precision != null ? Math.min(precision, MARGE_PRECISION_MAX) : 0;
+  if (distance - marge > BUREAU_RAYON) {
+    journal('refus_hors_zone', `précision ${precision != null ? Math.round(precision) + ' m' : 'inconnue'}`, distance);
     return res.status(403).json({
-      erreur: `Vous devez être au bureau pour badger (vous êtes à ${Math.round(distance)} m).`,
+      erreur: `Vous devez être au bureau pour badger (position à ${Math.round(distance)} m du bureau, précision ${precision != null ? '±' + Math.round(precision) + ' m' : 'inconnue'}).`,
       geoFailed: true,
       distance: Math.round(distance)
     });
@@ -436,8 +478,19 @@ app.post('/api/badger', rateLimit(10, 60_000), async (req, res) => {
   const aSortie = duJour.some(p => p.type === 'sortie');
 
   // Départ déjà enregistré → journée terminée, aucun badgeage possible
-  if (aSortie)
+  if (aSortie) {
+    journal('deja_termine', null, distance);
     return res.json({ ok: false, message: "Vous avez déjà enregistré votre départ aujourd'hui. Bonne soirée !" });
+  }
+
+  // Idempotence : l'agent redemande une arrivée déjà enregistrée (réponse perdue sur réseau mobile, double appui…)
+  // → on confirme l'arrivée existante au lieu d'enregistrer un départ par erreur.
+  if (typeDemande === 'entree' && aEntree) {
+    const e = duJour.find(p => p.type === 'entree');
+    journal('entree_deja_enregistree', e.heure, distance);
+    return res.json({ ok: true, dejaEnregistre: true, type: 'entree', retard: e.retard, heure: e.heure,
+      agent: { nom: agent.nom, prenom: agent.prenom, nom_complet: agent.nom_complet, poste: agent.poste } });
+  }
 
   // Arrivée déjà enregistrée → prochain badge = départ uniquement
   const type = aEntree ? 'sortie' : 'entree';
@@ -448,6 +501,7 @@ app.post('/api/badger', rateLimit(10, 60_000), async (req, res) => {
     if (derniereEntree) {
       const diffSec = (Date.now() - new Date(derniereEntree.timestamp).getTime()) / 1000;
       if (diffSec < 60) {
+        journal('sortie_trop_tot', null, distance);
         return res.status(400).json({
           ok: false,
           message: 'Votre arrivée vient d\'être enregistrée. Réessayez dans quelques instants.'
@@ -464,12 +518,14 @@ app.post('/api/badger', rateLimit(10, 60_000), async (req, res) => {
   if (photo && photo.startsWith('data:image')) photoData = photo;
 
   await pool.query(
-    `INSERT INTO pointages (id, agent_id, nom, prenom, nom_complet, poste, service, date, heure, type, retard, photo, source)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+    `INSERT INTO pointages (id, agent_id, nom, prenom, nom_complet, poste, service, date, heure, type, retard, photo, source, lat, lng, precision_m)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
     [pointageId, agent.id, agent.nom, agent.prenom,
      agent.nom_complet || `${agent.prenom} ${agent.nom}`,
-     agent.poste, agent.service || '', today, heure, type, retard, photoData, source || 'web']
+     agent.poste, agent.service || '', today, heure, type, retard, photoData, source || 'web',
+     parseFloat(lat), parseFloat(lng), precision]
   );
+  journal('ok_' + type, heure, distance);
 
   const pointage = {
     id: pointageId, agentId: agent.id, nom: agent.nom, prenom: agent.prenom,
