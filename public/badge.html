@@ -260,7 +260,6 @@
              margin:0 auto 10px; }
   @keyframes spin { to{transform:rotate(360deg)} }
 </style>
-<script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
 </head>
 <body>
 
@@ -332,7 +331,7 @@
   <div class="step" id="step-3">
     <div class="photo-header">
       <div class="agent-name-mini" id="photo-agent-nom"></div>
-      <div class="instruction">Test de vivacité — suivez l'instruction affichée</div>
+      <div class="instruction">Placez votre visage dans le cadre puis prenez la photo</div>
     </div>
 
     <!-- Vidéo caméra -->
@@ -345,9 +344,8 @@
         <div class="camera-corner c-bl"></div>
         <div class="camera-corner c-br"></div>
       </div>
-      <div class="liveness-badge" id="liveness-action-badge"></div>
     </div>
-    <div class="liveness-status" id="liveness-status">🔍 Positionnez votre visage dans le cadre...</div>
+    <div class="liveness-status" id="liveness-status"></div>
 
     <button class="btn-shoot" id="btn-capturer" onclick="capturerPhotoFinale()" style="display:none;width:100%;margin-top:12px;">
       <span>📷</span> Prendre la photo
@@ -356,13 +354,13 @@
     <!-- Preview après capture -->
     <div id="photo-preview">
       <img id="photo-img" src="" alt="Photo" />
-      <div class="preview-ok-badge">✓ Vivacité confirmée</div>
+      <div class="preview-ok-badge">✓ Photo prise</div>
     </div>
 
     <canvas id="photo-canvas"></canvas>
 
     <div class="photo-actions">
-      <button class="btn-retake" id="btn-retake" onclick="reprendrPhoto()">🔄 Refaire le test</button>
+      <button class="btn-retake" id="btn-retake" onclick="reprendrPhoto()">🔄 Reprendre la photo</button>
     </div>
     <button class="btn-valider-photo" id="btn-valider-photo" onclick="validerPhoto()">
       ✓ Valider et badger
@@ -399,9 +397,6 @@ let typeSelectionne  = null;   // 'entree' ou 'sortie'
 let photoBase64 = null;        // photo capturée
 let cameraStream = null;       // flux caméra
 let badgageEnCours = false;    // verrou anti-double-envoi
-let faceModelsReady = false;
-let landmarkModelsReady = false;
-let livenessActionValidee = null; // clé de l'action de vivacité confirmée (audit)
 
 
 // ── Géolocalisation ──
@@ -755,7 +750,7 @@ async function demarrerCamera() {
       if (video.readyState >= 2) return resolve();
       video.onloadedmetadata = resolve;
     });
-    demarrerDefiVivacite();
+    activerCapture();
   } catch(e) {
     document.getElementById('camera-container').innerHTML =
       `<div style="padding:30px;text-align:center;">
@@ -772,162 +767,19 @@ function arreterCamera() {
     cameraStream.getTracks().forEach(t => t.stop());
     cameraStream = null;
   }
-  clearInterval(livenessInterval);
-  clearTimeout(livenessTimeoutTimer);
-  clearInterval(captureCountdownInterval);
 }
 
-// ══════════════════════════════════════════
-// DÉFI DE VIVACITÉ — action aléatoire à chaque badgeage
-// ══════════════════════════════════════════
-const LIVENESS_ACTIONS = [
-  { key:'tete', icon:'🔄', label:'Tournez légèrement la tête' }
-];
-const LIVENESS_DUREE_MS = 9000;         // temps laissé pour réaliser l'action avant nouvelle tentative
-const LIVENESS_CAPTURE_WINDOW_MS = 15000; // temps laissé pour reprendre une pose neutre et prendre la photo
-
-let livenessInterval = null;
-let livenessTimeoutTimer = null;
-let livenessAction = null;
-let livenessState = 'calibrage'; // calibrage | attente | pret | detecte
-let livenessBaseline = null;
-let livenessBaselineSamples = [];
-let captureCountdownInterval = null;
-
-function choisirActionAleatoire() {
-  return LIVENESS_ACTIONS[0];
-}
-
-function distancePts(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
-
-function mesurerAction(landmarks, key) {
-  const pts = landmarks.positions;
-  if (!pts || pts.length < 68) return null;
-
-  if (key === 'tete') {
-    const largeur = distancePts(pts[0], pts[16]);
-    return largeur ? (pts[30].x - pts[0].x) / largeur : null;
-  }
-  return null;
-}
-
-function seuilFranchi(key, valeur, baseline) {
-  switch (key) {
-    case 'tete': return Math.abs(valeur - baseline) > 0.11;
-    default: return false;
-  }
-}
-
-async function demarrerDefiVivacite() {
-  clearInterval(livenessInterval);
-  clearTimeout(livenessTimeoutTimer);
-  clearInterval(captureCountdownInterval);
-  document.getElementById('btn-capturer').style.display = 'none';
-
+// Capture photo simple (test de vivacité supprimé le 28/11/2026)
+function activerCapture() {
   const statusEl = document.getElementById('liveness-status');
-
-  if (!landmarkModelsReady) {
-    statusEl.className = 'liveness-status';
-    statusEl.textContent = '⏳ Chargement de la vérification de vivacité...';
-    livenessTimeoutTimer = setTimeout(demarrerDefiVivacite, 700);
-    return;
-  }
-
-  livenessAction = choisirActionAleatoire();
-  livenessState = 'calibrage';
-  livenessBaseline = null;
-  livenessBaselineSamples = [];
-
-  document.getElementById('liveness-action-badge').innerHTML =
-    `<span>${livenessAction.icon}</span><span>${livenessAction.label}</span>`;
   statusEl.className = 'liveness-status';
-  statusEl.textContent = '🔍 Placez votre visage dans le cadre...';
-
-  const debut = Date.now();
-  const video = document.getElementById('camera-video');
-  const options = new faceapi.TinyFaceDetectorOptions({ scoreThreshold: 0.4 });
-
-  livenessInterval = setInterval(async () => {
-    if (Date.now() - debut > LIVENESS_DUREE_MS) {
-      clearInterval(livenessInterval);
-      statusEl.className = 'liveness-status warn';
-      statusEl.textContent = '⏱️ Action non détectée, nouvelle tentative...';
-      livenessTimeoutTimer = setTimeout(demarrerDefiVivacite, 1200);
-      return;
-    }
-
-    let result;
-    try {
-      result = await faceapi.detectSingleFace(video, options).withFaceLandmarks(true);
-    } catch(e) { return; }
-
-    if (!result) {
-      statusEl.className = 'liveness-status';
-      statusEl.textContent = '🔍 Aucun visage détecté, positionnez-vous dans le cadre.';
-      return;
-    }
-
-    const mesure = mesurerAction(result.landmarks, livenessAction.key);
-    if (mesure == null) return;
-
-    if (livenessState === 'calibrage') {
-      livenessBaselineSamples.push(mesure);
-      if (livenessBaselineSamples.length >= 4) {
-        livenessBaseline = livenessBaselineSamples.reduce((a,b) => a+b, 0) / livenessBaselineSamples.length;
-        livenessState = 'attente';
-        statusEl.textContent = `👉 ${livenessAction.label}`;
-      }
-      return;
-    }
-
-    if (livenessState === 'attente') {
-      if (seuilFranchi(livenessAction.key, mesure, livenessBaseline)) {
-        confirmerVivacite();
-      }
-      return;
-    }
-  }, 180);
-}
-
-function confirmerVivacite() {
-  clearInterval(livenessInterval);
-  clearTimeout(livenessTimeoutTimer);
-  livenessState = 'pret';
-  livenessActionValidee = livenessAction ? livenessAction.key : null;
-
-  document.getElementById('liveness-action-badge').innerHTML = '<span>✅</span><span>Vivacité confirmée</span>';
-  activerCaptureManuelle();
-}
-
-// Le geste ne sert que de preuve de vivacité — la photo réellement
-// conservée est prise ensuite, manuellement, une fois l'agent en pose neutre.
-function activerCaptureManuelle() {
-  const statusEl = document.getElementById('liveness-status');
-  const btnCapturer = document.getElementById('btn-capturer');
-  btnCapturer.style.display = 'flex';
-
-  let restant = Math.ceil(LIVENESS_CAPTURE_WINDOW_MS / 1000);
-  statusEl.className = 'liveness-status ok';
-  statusEl.textContent = `✅ Reprenez une pose neutre puis prenez votre photo (${restant}s)`;
-
-  clearInterval(captureCountdownInterval);
-  captureCountdownInterval = setInterval(() => {
-    restant--;
-    if (restant <= 0) {
-      clearInterval(captureCountdownInterval);
-      btnCapturer.style.display = 'none';
-      statusEl.className = 'liveness-status warn';
-      statusEl.textContent = '⏱️ Délai dépassé, nouvelle vérification...';
-      livenessTimeoutTimer = setTimeout(demarrerDefiVivacite, 800);
-      return;
-    }
-    statusEl.textContent = `✅ Reprenez une pose neutre puis prenez votre photo (${restant}s)`;
-  }, 1000);
+  statusEl.textContent = '📷 Placez votre visage dans le cadre puis appuyez sur « Prendre la photo ».';
+  document.getElementById('btn-capturer').style.display = 'flex';
 }
 
 function capturerPhotoFinale() {
-  clearInterval(captureCountdownInterval);
   document.getElementById('btn-capturer').style.display = 'none';
+  document.getElementById('liveness-status').textContent = '';
 
   const video = document.getElementById('camera-video');
   const canvas = document.getElementById('photo-canvas');
@@ -949,25 +801,13 @@ function capturerPhotoFinale() {
   document.getElementById('btn-valider-photo').style.display = 'flex';
 }
 
-async function chargerModelesFaceApi() {
-  try {
-    const weightsUrl = 'https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js/weights';
-    await Promise.all([
-      faceapi.nets.tinyFaceDetector.loadFromUri(weightsUrl),
-      faceapi.nets.faceLandmark68TinyNet.loadFromUri(weightsUrl)
-    ]);
-    faceModelsReady = true;
-    landmarkModelsReady = true;
-  } catch(e) {}
-}
-
 function reprendrPhoto() {
   photoBase64 = null;
   document.getElementById('camera-container').style.display = 'flex';
   document.getElementById('photo-preview').style.display = 'none';
   document.getElementById('btn-retake').style.display = 'none';
   document.getElementById('btn-valider-photo').style.display = 'none';
-  demarrerDefiVivacite();
+  activerCapture();
 }
 
 function validerPhoto() {
@@ -1007,8 +847,7 @@ async function badger(type) {
         photo: photoBase64,
         lat: geoLat,
         lng: geoLng,
-        accuracy: geoAcc,
-        livenessAction: livenessActionValidee
+        accuracy: geoAcc
       })
     });
     const data = await resp.json();
@@ -1101,9 +940,6 @@ function recommencer() {
   typeSelectionne  = null;
   photoBase64      = null;
   badgageEnCours   = false;
-  livenessAction   = null;
-  livenessActionValidee = null;
-  livenessState    = 'calibrage';
   document.getElementById('search').value = '';
   afficherAgents(agents);
   arreterCamera();
@@ -1114,7 +950,6 @@ function recommencer() {
 // INIT
 // ══════════════════════════════════════════
 chargerAgents();
-chargerModelesFaceApi();
 </script>
 </body>
 </html>
