@@ -785,6 +785,8 @@ function estEquipeBO(agent) {
 }
 // Agents passés au Back Office en cours de route : considérés BO à partir de cette date (ISO) seulement
 const BO_DEPUIS = { CC05: '2026-12-08' }; // Flora BOMIN (Call Center -> Back Office)
+// Validation manuelle des samedis de télétravail BO à partir de cette date (ISO)
+const TT_VALIDATION_DEBUT = '2026-11-23';
 function estBOALaDate(agent, dateStr) {
   if (!estEquipeBO(agent)) return false;
   const debut = BO_DEPUIS[agent.id];
@@ -1962,7 +1964,8 @@ async function genererRapportRH() {
     // Back Office : samedi télétravail (1 sur 2 depuis le 20/06/2026) → jour ouvré (½ j.) dont le statut
     // est validé manuellement (présent / absent / absence justifiée). Aucune présence par défaut.
     const estBO = estEquipeBO(a);
-    const samedisTT = estBO ? samedisTTPeriode.filter(d => estBOALaDate(a, d)) : [];
+    // Avant le 23/11/2026 : ancien calcul (samedi de télétravail exclu du décompte, ni présence ni absence)
+    const samedisTT = estBO ? samedisTTPeriode.filter(d => toISOStr(d) >= TT_VALIDATION_DEBUT && estBOALaDate(a, d)) : [];
     const ttSet = new Set(samedisTT);
     const joursOuvresAgent = [...new Set([
       ...joursOuvres.filter(d => !ttSet.has(d) && !(estBOALaDate(a, d) && estTeletravailBOSamedi(d))),
