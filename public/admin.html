@@ -783,6 +783,29 @@ function estEquipeBO(agent) {
   }
   return false;
 }
+// Agents passés au Back Office en cours de route : considérés BO à partir de cette date (ISO) seulement
+const BO_DEPUIS = { CC05: '2026-12-08' }; // Flora BOMIN (Call Center -> Back Office)
+function estBOALaDate(agent, dateStr) {
+  if (!estEquipeBO(agent)) return false;
+  const debut = BO_DEPUIS[agent.id];
+  return !debut || toISOStr(dateStr) >= debut;
+}
+// Samedis de télétravail BO entre du et au (ISO), jusqu'à aujourd'hui inclus — format "DD/MM/YYYY"
+function samedisTeletravailPeriode(du, au) {
+  const ancre = new Date(2026, 5, 20);
+  let d = du ? parseDateFR(du) : new Date(ancre);
+  const fin = au ? parseDateFR(au) : new Date();
+  const auj = new Date(); auj.setHours(0, 0, 0, 0);
+  const limite = fin < auj ? fin : auj;
+  if (!d || d < ancre) d = new Date(ancre);
+  const res = [];
+  while (d <= limite) {
+    const fr = `${String(d.getDate()).padStart(2,'0')}/${String(d.getMonth()+1).padStart(2,'0')}/${d.getFullYear()}`;
+    if (estTeletravailBOSamedi(fr)) res.push(fr);
+    d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+  }
+  return res;
+}
 function jourPoids(dateStr) {
   const dt = parseDateFR(dateStr);
   return (dt && dt.getDay() === 6) ? 0.5 : 1; // samedi = demi-journée
@@ -1899,12 +1922,14 @@ async function genererRapportRH() {
   if (du) params.set('du', du);
   if (au) params.set('au', au);
 
-  const [agentsList, ptsPeriode, toutesDemandes, justifsManuelles] = await Promise.all([
+  const [agentsList, ptsPeriode, toutesDemandes, justifsManuelles, teletravailStatuts] = await Promise.all([
     fetch('/api/agents').then(r => r.json()).catch(() => []),
     fetch('/api/pointages?' + params + '&nophoto=1').then(r => r.json()).catch(() => []),
     fetch('/api/demandes?' + params).then(r => r.json()).catch(() => []),
-    fetch('/api/justifications?' + params).then(r => r.json()).catch(() => [])
+    fetch('/api/justifications?' + params).then(r => r.json()).catch(() => []),
+    fetch('/api/teletravail?' + params).then(r => r.ok ? r.json() : []).catch(() => [])
   ]);
+  const samedisTTPeriode = samedisTeletravailPeriode(du, au);
 
   // Carte agentId → service réel + fallback poste
   const serviceParAgent = {};
@@ -1934,9 +1959,20 @@ async function genererRapportRH() {
 
   // Calcul par agent
   const rapport = agentsFiltres.map(a => {
-    // Back Office : samedi télétravail (1 sur 2 depuis le 20/06/2026) → exclu du décompte, pas une absence
+    // Back Office : samedi télétravail (1 sur 2 depuis le 20/06/2026) → jour ouvré (½ j.) dont le statut
+    // est validé manuellement (présent / absent / absence justifiée). Aucune présence par défaut.
     const estBO = estEquipeBO(a);
-    const joursOuvresAgent = estBO ? joursOuvres.filter(d => !estTeletravailBOSamedi(d)) : joursOuvres;
+    const samedisTT = estBO ? samedisTTPeriode.filter(d => estBOALaDate(a, d)) : [];
+    const ttSet = new Set(samedisTT);
+    const joursOuvresAgent = [...new Set([
+      ...joursOuvres.filter(d => !ttSet.has(d) && !(estBOALaDate(a, d) && estTeletravailBOSamedi(d))),
+      ...samedisTT
+    ])].sort((x, y) => toISOStr(x).localeCompare(toISOStr(y)));
+    const ttStatuts = samedisTT.map(d => {
+      const t = (teletravailStatuts || []).find(t => t.agentId === a.id && t.date === toISOStr(d));
+      return { date: d, statut: t ? t.statut : null, heureDebut: t ? t.heureDebut : null };
+    });
+    const ttPresents = ttStatuts.filter(t => t.statut === 'present');
     const nbJAgent = joursOuvresAgent.reduce((s, d) => s + jourPoids(d), 0) || 1;
 
     const ptsPeriodeAgent = ptsPeriode.filter(p => p.agentId === a.id);
@@ -1947,6 +1983,10 @@ async function genererRapportRH() {
       datesSortie.has(e.date) || (e.date && e.date.includes('/07/2026'))
     );
     const joursRetard = entreesPresentes.filter(p => isRetard(p));
+    // Télétravail : retard si l'heure de début validée dépasse 09h30
+    joursRetard.push(...ttPresents
+      .map(t => ({ date: t.date, heure: t.heureDebut, type: 'entree', teletravail: true }))
+      .filter(isRetard));
     const retards   = joursRetard.length;
 
     // Toutes les demandes de l'agent dans la période (hors refusées)
@@ -1972,7 +2012,8 @@ async function genererRapportRH() {
     );
     const datesPresent = new Set([
       ...entreesPresentes.map(p => p.date),
-      ...joursOuvresAgent.filter(d => justifJuil2026ISOSet.has(toISOStr(d)))
+      ...joursOuvresAgent.filter(d => justifJuil2026ISOSet.has(toISOStr(d))),
+      ...ttPresents.map(t => t.date)
     ]);
     const presencesBrutes = [...datesPresent].reduce((s, d) => s + jourPoids(d), 0);
     const absRetards = Math.min(Math.floor(retardsPenalisables / 3), presencesBrutes);
@@ -1990,7 +2031,8 @@ async function genererRapportRH() {
     const joursViaManuelleISO = new Set(justifsManuAgent.map(j => toISOStr(j.date)));
     const joursJustifies = new Set([
       ...joursViaDemandeAppr,
-      ...joursAbsents.filter(d => joursViaManuelleISO.has(toISOStr(d)))
+      ...joursAbsents.filter(d => joursViaManuelleISO.has(toISOStr(d))),
+      ...ttStatuts.filter(t => t.statut === 'absent_justifie').map(t => t.date)
     ]);
     const avecJustif = [...joursJustifies].reduce((s, d) => s + jourPoids(d), 0);
     const sansJustif = absences - avecJustif;
@@ -2010,7 +2052,8 @@ async function genererRapportRH() {
       service: serviceParAgent[a.id] || '—',
       presences, absences, retards, taux, nbJAgent,
       avecJustif, sansJustif, justifAbsBO, demandesAbsTotal: demandesAbs.length,
-      permissions, joursAbsents, joursRetard, retardsJustifies, retardsNonJustifies, retardsPenalisables, absRetards
+      permissions, joursAbsents, joursRetard, retardsJustifies, retardsNonJustifies, retardsPenalisables, absRetards,
+      ttStatuts, ttPresences: ttPresents.length * 0.5, ttAValider: ttStatuts.filter(t => !t.statut).length
     };
   });
 
@@ -2074,7 +2117,7 @@ async function genererRapportRH() {
       tbody.innerHTML += `<tr>
         <td><div style="font-weight:700;font-size:0.88rem;">${a.nom}</div><div style="font-size:0.74rem;color:#aaa;">${a.id}</div></td>
         <td>—</td>
-        <td><strong style="color:#1e8449;">${a.presences}</strong></td>
+        <td><strong style="color:#1e8449;">${a.presences}</strong>${a.ttStatuts && a.ttStatuts.length ? `<div onclick="voirTeletravail('${a.id}')" title="Valider les samedis de télétravail" style="cursor:pointer;font-size:0.72rem;color:#7c3aed;margin-top:2px;"><u>🏠 dont ${a.ttPresences} télétravail</u>${a.ttAValider ? ` <span style="background:#fef3c7;color:#92400e;border-radius:6px;padding:1px 6px;font-weight:700;">⏳ ${a.ttAValider} à valider</span>` : ''}</div>` : ''}</td>
         <td ${a.retards > 0 ? `onclick="voirJoursRetard('${a.id}')" title="Voir les jours de retard" style="cursor:pointer;"` : ''}><strong style="color:${a.retards > 0 ? '#e67e22' : '#ccc'};">${a.retards > 0 ? `<u>${a.retards}</u>` : '—'}</strong>${a.retardsJustifies > 0 ? `<div style="font-size:0.72rem;color:#1e8449;">✅ ${a.retardsJustifies} justifié${a.retardsJustifies > 1 ? 's' : ''}</div>` : ''}</td>
         <td ${a.absences > 0 ? `onclick="voirJoursAbsents('${a.id}')" title="Voir les jours" style="cursor:pointer;"` : ''}><strong style="color:${a.absences > 0 ? '#c0392b' : '#ccc'};">${a.absences > 0 ? `<u>${a.absences}</u>` : '—'}</strong>${a.absRetards > 0 ? `<div style="font-size:0.72rem;color:#d68910;">dont ${a.absRetards} via retards</div>` : ''}</td>
         <td><strong style="color:${tauxColor};">${a.taux}%</strong></td>
@@ -2098,23 +2141,23 @@ async function exporterRapportRHExcel() {
   const { rapport, du, au, nbJ } = _rapportRHData;
   const wb = XLSX.utils.book_new();
 
-  const rows = [['Nom', 'ID Agent', 'Service', 'Jours ouvrés', 'Présences', 'Retards', 'Absences', 'dont via retards', 'Taux %', 'Avec justif.', 'Sans justif.', 'Permissions formelles']];
+  const rows = [['Nom', 'ID Agent', 'Service', 'Jours ouvrés', 'Présences', 'dont télétravail', 'Télétravail à valider', 'Retards', 'Absences', 'dont via retards', 'Taux %', 'Avec justif.', 'Sans justif.', 'Permissions formelles']];
   const svcOrdreXls = ['Superviseur', 'Back Office', 'Call Center'];
   const svcGroupsXls = {};
   rapport.forEach(a => { const s = svcOrdreXls.includes(a.service) ? a.service : 'Autre'; (svcGroupsXls[s] = svcGroupsXls[s] || []).push(a); });
   [...svcOrdreXls, 'Autre'].filter(s => svcGroupsXls[s]?.length).forEach(svc => {
-    rows.push([`── ${svc.toUpperCase()} ──`, '', '', '', '', '', '', '', '', '', '', '']);
+    rows.push([`── ${svc.toUpperCase()} ──`, '', '', '', '', '', '', '', '', '', '', '', '', '']);
     svcGroupsXls[svc].forEach(a => {
       const j = a.justifAbsBO || 0;
       const presXls = a.presences + j;
       const absXls  = a.absences  - j;
       const tauxXls = (((presXls) / (a.nbJAgent ?? nbJ)) * 100).toFixed(1) + '%';
-      rows.push([a.nom, a.id, a.service, a.nbJAgent ?? nbJ, presXls, a.retardsNonJustifies, absXls, a.absRetards, tauxXls, a.avecJustif - j, a.sansJustif, a.permissions]);
+      rows.push([a.nom, a.id, a.service, a.nbJAgent ?? nbJ, presXls, a.ttPresences || 0, a.ttAValider || 0, a.retardsNonJustifies, absXls, a.absRetards, tauxXls, a.avecJustif - j, a.sansJustif, a.permissions]);
     });
   });
 
   const ws = XLSX.utils.aoa_to_sheet(rows);
-  ws['!cols'] = [22,10,14,12,10,10,10,16,10,12,12,18].map(w => ({ wch: w }));
+  ws['!cols'] = [22,10,14,12,10,14,18,10,10,16,10,12,12,18].map(w => ({ wch: w }));
   XLSX.utils.book_append_sheet(wb, ws, 'Rapport RH');
 
   const periode = du && au ? `_${du}_au_${au}` : '';
@@ -2219,7 +2262,7 @@ function voirJoursRetard(agentId) {
     }
     return `<tr style="border-bottom:1px solid #f0f0f0;">
       <td style="padding:9px 14px;font-size:0.85rem;text-transform:capitalize;">${fmt(p.date)}</td>
-      <td style="padding:9px 14px;"><span style="color:#e67e22;font-weight:600;">⏰ ${p.heure}</span></td>
+      <td style="padding:9px 14px;"><span style="color:#e67e22;font-weight:600;">⏰ ${p.heure}</span>${p.teletravail ? ' <span style="font-size:0.72rem;color:#7c3aed;">🏠 télétravail</span>' : ''}</td>
       <td style="padding:9px 14px;">${justif}</td>
     </tr>`;
   }).join('');
@@ -2265,8 +2308,15 @@ function voirJoursAbsents(agentId) {
     const dem = demandesAgent.find(d => dateISO >= toISOStr(d.dateDebut) && dateISO <= toISOStr(d.dateFin || d.dateDebut));
     const manuelle = justifsManuAgent.find(j => j.date === dateISO || j.date === date);
     const estSamedi = parseDateFR(date)?.getDay() === 6;
+    const tt = (agent.ttStatuts || []).find(t => t.date === date);
     let justif;
-    if (manuelle) {
+    if (tt) {
+      const lib = tt.statut === 'absent_justifie' ? '<span style="color:#1e8449;font-size:0.82rem;">✅ Justifiée</span>'
+        : tt.statut === 'absent' ? '<span style="color:#c0392b;font-size:0.82rem;">❌ Absent (validé)</span>'
+        : '<span style="color:#92400e;font-size:0.82rem;">⏳ Télétravail à valider</span>';
+      justif = `${lib} <button onclick="voirTeletravail('${agentId}')"
+          style="margin-left:8px;border:none;background:#f3e8ff;color:#7c3aed;cursor:pointer;font-size:0.78rem;padding:3px 9px;border-radius:6px;font-weight:600;">🏠 Valider</button>`;
+    } else if (manuelle) {
       justif = `<span style="color:#1e8449;font-size:0.82rem;">✅ Justifiée</span>
         <button onclick="retirerJustifManuelle('${manuelle.id}','${agentId}')" title="Retirer la justification"
           style="margin-left:8px;border:none;background:none;color:#c0392b;cursor:pointer;font-size:0.78rem;padding:2px 6px;border-radius:6px;background:#fde8e8;">✕ Retirer</button>`;
@@ -2312,6 +2362,74 @@ function voirJoursAbsents(agentId) {
     </table>`;
 
   document.getElementById('modal-absences').style.display = 'flex';
+}
+
+function voirTeletravail(agentId) {
+  if (!_rapportRHData) return;
+  const { rapport, du, au } = _rapportRHData;
+  const agent = rapport.find(a => a.id === agentId);
+  if (!agent || !agent.ttStatuts?.length) return;
+  const fmt = dateStr => parseDateFR(dateStr).toLocaleDateString('fr-FR', { weekday: 'long', day: '2-digit', month: 'long' });
+  const btn = (bg, color) => `border:none;background:${bg};color:${color};cursor:pointer;font-size:0.76rem;padding:4px 9px;border-radius:6px;font-weight:600;margin:2px;`;
+  const rows = agent.ttStatuts.map(t => {
+    const iso = toISOStr(t.date);
+    const idH = `tt-h-${agentId}-${iso}`;
+    const etat = t.statut === 'present'
+        ? `<span style="color:#1e8449;font-weight:700;">✅ Présent</span> <span style="font-size:0.78rem;color:#666;">début ${t.heureDebut}${isRetard({ type: 'entree', heure: t.heureDebut }) ? ' · <span style="color:#e67e22;">retard</span>' : ''}</span>`
+      : t.statut === 'absent' ? '<span style="color:#c0392b;font-weight:700;">❌ Absent</span>'
+      : t.statut === 'absent_justifie' ? '<span style="color:#1A5676;font-weight:700;">📄 Absence justifiée</span>'
+      : '<span style="color:#92400e;font-weight:700;">⏳ À valider</span>';
+    return `<tr style="border-bottom:1px solid #f0f0f0;">
+      <td style="padding:9px 14px;font-size:0.85rem;text-transform:capitalize;">${fmt(t.date)} <span style="font-size:0.72rem;background:#fef3c7;color:#92400e;border-radius:6px;padding:1px 6px;">½ j.</span></td>
+      <td style="padding:9px 14px;">${etat}</td>
+      <td style="padding:9px 14px;white-space:nowrap;">
+        <input type="time" id="${idH}" value="${t.heureDebut || ''}" title="Heure de début (obligatoire pour Présent)"
+          style="padding:3px 6px;border:1.5px solid #dde6ef;border-radius:6px;font-size:0.78rem;">
+        <button onclick="validerTeletravail('${agentId}','${iso}','present')" style="${btn('#e8f5e9','#1e8449')}">✅ Présent</button>
+        <button onclick="validerTeletravail('${agentId}','${iso}','absent')" style="${btn('#fde8e8','#c0392b')}">❌ Absent</button>
+        <button onclick="validerTeletravail('${agentId}','${iso}','absent_justifie')" style="${btn('#eaf4fb','#1A5676')}">📄 Abs. justifiée</button>
+        ${t.statut ? `<button onclick="reinitTeletravail('${agentId}','${iso}')" title="Remettre à valider" style="${btn('#f0f4f8','#555')}">↺</button>` : ''}
+      </td>
+    </tr>`;
+  }).join('');
+  const periode = du && au ? ` · ${du} → ${au}` : '';
+  document.getElementById('modal-abs-titre').textContent = `Samedis de télétravail — ${agent.nom}`;
+  document.getElementById('modal-abs-sous-titre').textContent = `${agent.ttStatuts.length} samedi${agent.ttStatuts.length > 1 ? 's' : ''}${periode}`;
+  document.getElementById('modal-abs-contenu').innerHTML = `
+    <p style="font-size:0.78rem;color:#5b21b6;background:#f3e8ff;border-radius:8px;padding:8px 12px;margin:0 0 12px 0;">
+      Aucune présence n'est comptée par défaut : un samedi non validé compte comme absence.
+      Pour « Présent », indiquez l'heure de début : au-delà de 09h30, un retard est compté.</p>
+    <table style="width:100%;border-collapse:collapse;">
+      <thead><tr style="background:#f3e8ff;">
+        <th style="padding:8px 14px;text-align:left;font-size:0.74rem;color:#7c3aed;text-transform:uppercase;letter-spacing:0.4px;">Date</th>
+        <th style="padding:8px 14px;text-align:left;font-size:0.74rem;color:#7c3aed;text-transform:uppercase;letter-spacing:0.4px;">Statut</th>
+        <th style="padding:8px 14px;text-align:left;font-size:0.74rem;color:#7c3aed;text-transform:uppercase;letter-spacing:0.4px;">Valider</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+  document.getElementById('modal-absences').style.display = 'flex';
+}
+
+async function validerTeletravail(agentId, dateISO, statut) {
+  const body = { agentId, date: dateISO, statut };
+  if (statut === 'present') {
+    const h = document.getElementById(`tt-h-${agentId}-${dateISO}`)?.value;
+    if (!h) { alert("Indiquez l'heure de début avant de valider la présence."); return; }
+    body.heureDebut = h;
+  }
+  const res = await fetch('/api/teletravail', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  if (!res.ok) { const e = await res.json().catch(() => ({})); alert(e.erreur || 'Enregistrement impossible.'); return; }
+  await genererRapportRH();
+  voirTeletravail(agentId);
+}
+
+async function reinitTeletravail(agentId, dateISO) {
+  const res = await fetch(`/api/teletravail/${agentId}/${dateISO}`, { method: 'DELETE' });
+  if (!res.ok) return;
+  await genererRapportRH();
+  voirTeletravail(agentId);
 }
 
 async function marquerJustifie(agentId, dateISO, type = 'absence') {

@@ -147,6 +147,19 @@ async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_justif_date  ON justifications_manuelles(date);
   `);
 
+  // Samedis de télétravail BO : statut validé manuellement par l'admin (aucune présence par défaut)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS teletravail_statuts (
+      agent_id    TEXT NOT NULL,
+      date        TEXT NOT NULL,          -- ISO YYYY-MM-DD
+      statut      TEXT NOT NULL,          -- present | absent | absent_justifie
+      heure_debut TEXT,                   -- HH:MM, pour le calcul du retard (présence uniquement)
+      valide_par  TEXT,
+      updated_at  TIMESTAMPTZ DEFAULT NOW(),
+      PRIMARY KEY (agent_id, date)
+    );
+  `).catch(e => console.error('Migration teletravail_statuts :', e.message));
+
   // Traçabilité des badgeages : position GPS + journal de toutes les tentatives (réussies ou refusées)
   await pool.query(`
     ALTER TABLE pointages ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
@@ -707,6 +720,40 @@ app.get('/api/demandes/:id/pj/:index', requireAuth, async (req, res) => {
   res.setHeader('Content-Type', mime);
   res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(pj.nom)}"`);
   res.send(buf);
+});
+
+// ── Samedis de télétravail BO : validation manuelle ──
+app.get('/api/teletravail', requireAuth, async (req, res) => {
+  let query = 'SELECT * FROM teletravail_statuts WHERE 1=1';
+  const params = [];
+  if (req.query.du) { params.push(req.query.du); query += ` AND date >= $${params.length}`; }
+  if (req.query.au) { params.push(req.query.au); query += ` AND date <= $${params.length}`; }
+  const { rows } = await pool.query(query, params);
+  res.json(rows.map(r => ({ agentId: r.agent_id, date: r.date, statut: r.statut, heureDebut: r.heure_debut, validePar: r.valide_par })));
+});
+
+app.post('/api/teletravail', requireAuth, requireAdmin, async (req, res) => {
+  const { agentId, date, statut } = req.body;
+  if (!agentId || !/^\d{4}-\d{2}-\d{2}$/.test(date || '') || !['present', 'absent', 'absent_justifie'].includes(statut))
+    return res.status(400).json({ erreur: 'agentId, date (AAAA-MM-JJ) et statut valides requis.' });
+  let heure = null;
+  if (statut === 'present') {
+    heure = String(req.body.heureDebut || '').trim();
+    if (!/^\d{2}:\d{2}$/.test(heure)) return res.status(400).json({ erreur: 'Heure de début requise (HH:MM) pour valider une présence.' });
+  }
+  await pool.query(
+    `INSERT INTO teletravail_statuts (agent_id, date, statut, heure_debut, valide_par, updated_at)
+     VALUES ($1,$2,$3,$4,$5,NOW())
+     ON CONFLICT (agent_id, date) DO UPDATE SET statut=$3, heure_debut=$4, valide_par=$5, updated_at=NOW()`,
+    [String(agentId).toUpperCase(), date, statut, heure, req.session.user.nom || req.session.user.login]
+  );
+  res.json({ ok: true });
+});
+
+app.delete('/api/teletravail/:agentId/:date', requireAuth, requireAdmin, async (req, res) => {
+  await pool.query('DELETE FROM teletravail_statuts WHERE agent_id = $1 AND date = $2',
+    [req.params.agentId.toUpperCase(), req.params.date]);
+  res.json({ ok: true });
 });
 
 // ── Justifications manuelles ──
