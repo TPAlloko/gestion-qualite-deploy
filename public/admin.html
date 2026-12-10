@@ -785,6 +785,8 @@ function estEquipeBO(agent) {
 }
 // Agents passés au Back Office en cours de route : considérés BO à partir de cette date (ISO) seulement
 const BO_DEPUIS = { CC05: '2026-12-08' }; // Flora BOMIN (Call Center -> Back Office)
+// Agents partis (désactivés) : 1er jour d'absence de l'effectif (ISO). Jours ouvrés comptés jusqu'à la veille.
+const AGENTS_DEPART = { BO05: '2026-12-08' }; // Candide FOTIENHORO (démission)
 // Validation manuelle des samedis de télétravail BO à partir de cette date (ISO)
 const TT_VALIDATION_DEBUT = '2026-11-23';
 function estBOALaDate(agent, dateStr) {
@@ -1925,7 +1927,8 @@ async function genererRapportRH() {
   if (au) params.set('au', au);
 
   const [agentsList, ptsPeriode, toutesDemandes, justifsManuelles, teletravailStatuts] = await Promise.all([
-    fetch('/api/agents').then(r => r.json()).catch(() => []),
+    fetch('/api/agents?tous=1').then(r => r.json())
+      .then(l => l.filter(a => a.actif !== false || AGENTS_DEPART[a.id])).catch(() => []),
     fetch('/api/pointages?' + params + '&nophoto=1').then(r => r.json()).catch(() => []),
     fetch('/api/demandes?' + params).then(r => r.json()).catch(() => []),
     fetch('/api/justifications?' + params).then(r => r.json()).catch(() => []),
@@ -1948,6 +1951,8 @@ async function genererRapportRH() {
   // Filtrer agents par service, triés par nom
   const agentsFiltres = agentsList
     .filter(a => !filtreService || serviceParAgent[a.id] === filtreService)
+    // Agent parti : affiché seulement si la période commence avant son départ
+    .filter(a => !AGENTS_DEPART[a.id] || !du || du < AGENTS_DEPART[a.id])
     .sort((a, b) => (a.nom_complet || `${a.prenom} ${a.nom}`).localeCompare(b.nom_complet || `${b.prenom} ${b.nom}`));
 
   // Nombre de jours ouvrés : dates distinctes où quelqu'un a badgé (déjà filtrés par serveur)
@@ -1965,12 +1970,14 @@ async function genererRapportRH() {
     // est validé manuellement (présent / absent / absence justifiée). Aucune présence par défaut.
     const estBO = estEquipeBO(a);
     // Avant le 23/11/2026 : ancien calcul (samedi de télétravail exclu du décompte, ni présence ni absence)
-    const samedisTT = estBO ? samedisTTPeriode.filter(d => toISOStr(d) >= TT_VALIDATION_DEBUT && estBOALaDate(a, d)) : [];
+    const samedisTT = estBO ? samedisTTPeriode.filter(d => toISOStr(d) >= TT_VALIDATION_DEBUT && estBOALaDate(a, d)
+      && (!AGENTS_DEPART[a.id] || toISOStr(d) < AGENTS_DEPART[a.id])) : [];
     const ttSet = new Set(samedisTT);
     const joursOuvresAgent = [...new Set([
       ...joursOuvres.filter(d => !ttSet.has(d) && !(estBOALaDate(a, d) && estTeletravailBOSamedi(d))),
       ...samedisTT
-    ])].sort((x, y) => toISOStr(x).localeCompare(toISOStr(y)));
+    ])].filter(d => !AGENTS_DEPART[a.id] || toISOStr(d) < AGENTS_DEPART[a.id])
+      .sort((x, y) => toISOStr(x).localeCompare(toISOStr(y)));
     const ttStatuts = samedisTT.map(d => {
       const t = (teletravailStatuts || []).find(t => t.agentId === a.id && t.date === toISOStr(d));
       return { date: d, statut: t ? t.statut : null, heureDebut: t ? t.heureDebut : null };
