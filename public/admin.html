@@ -223,9 +223,12 @@
   </div>
   <div class="header-right">
     <div class="live-dot"><div class="dot"></div>Temps réel</div>
-    <button id="btn-notif-bo" onclick="basculerNotifBO()" title="Notifications à l'arrivée des agents Back Office"
+    <button id="btn-notif-bo" onclick="basculerNotifBO()" title="Notifications de tous les pointages, même hors de la page admin"
       style="background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.2);color:white;
-             padding:6px 12px;border-radius:8px;cursor:pointer;font-size:0.8rem;font-weight:600;">🔔 Notifs BO</button>
+             padding:6px 12px;border-radius:8px;cursor:pointer;font-size:0.8rem;font-weight:600;">🔔 Notifications</button>
+    <button id="btn-notif-test" onclick="testerNotif()" title="Envoyer une notification de test sur cet appareil"
+      style="display:none;background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.2);color:white;
+             padding:6px 10px;border-radius:8px;cursor:pointer;font-size:0.8rem;font-weight:600;">🧪 Tester</button>
     <div class="header-heure" id="heure-header"></div>
     <div style="display:flex;align-items:center;gap:10px;border-left:1px solid rgba(255,255,255,0.2);padding-left:16px;">
       <div style="text-align:right;">
@@ -1469,8 +1472,22 @@ async function majBoutonNotifBO() {
   const reg = await navigator.serviceWorker.register('/sw.js');
   const sub = await reg.pushManager.getSubscription();
   const actif = sub && Notification.permission === 'granted';
-  btn.textContent = actif ? '🔔 Notifs BO activées' : '🔕 Activer notifs BO';
+  btn.textContent = actif ? '🔔 Notifications activées' : '🔕 Activer les notifications';
   btn.style.background = actif ? 'rgba(46,204,113,0.35)' : 'rgba(255,255,255,0.12)';
+  const btnTest = document.getElementById('btn-notif-test');
+  if (btnTest) btnTest.style.display = actif ? '' : 'none';
+}
+
+async function testerNotif() {
+  try {
+    const r = await fetch('/api/admin/push/test', { method: 'POST' });
+    const b = await r.json();
+    if (!r.ok) { alert(b.erreur || 'Test impossible.'); return; }
+    if (b.envoyes > 0 && !b.erreurs.length)
+      alert(`Notification de test envoyée à ${b.envoyes} appareil(s). Si rien ne s'affiche, vérifiez que les notifications du navigateur sont autorisées dans les réglages du téléphone / de Windows.`);
+    else
+      alert(`Appareils abonnés : ${b.abonnes} · envoyées : ${b.envoyes}` + (b.erreurs.length ? `\nErreurs : ${b.erreurs.join(' | ')}` : ''));
+  } catch (e) { alert('Test impossible : ' + e.message); }
 }
 
 async function basculerNotifBO() {
@@ -1479,7 +1496,7 @@ async function basculerNotifBO() {
     await navigator.serviceWorker.ready;
     const existante = await reg.pushManager.getSubscription();
     if (existante && Notification.permission === 'granted') {
-      if (!confirm('Désactiver les notifications d\'arrivée BO sur cet appareil ?')) return;
+      if (!confirm('Désactiver les notifications de pointage sur cet appareil ?')) return;
       await fetch('/api/admin/push/unsubscribe', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ endpoint: existante.endpoint })
@@ -1497,6 +1514,7 @@ async function basculerNotifBO() {
       body: JSON.stringify({ subscription: sub })
     });
     if (!res.ok) { const e = await res.json().catch(() => ({})); alert(e.erreur || 'Erreur lors de l\'activation.'); }
+    else { await majBoutonNotifBO(); await testerNotif(); }
   } catch (e) {
     alert('Impossible d\'activer les notifications : ' + e.message);
   }

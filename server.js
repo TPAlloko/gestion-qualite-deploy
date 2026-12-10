@@ -548,7 +548,7 @@ app.post('/api/badger', rateLimit(6, 60_000, req => 'badge:' + String((req.body 
 
   io.emit('nouveau-pointage', pointage);
   io.emit('stats-update');
-  if (type === 'entree' && estAgentBO(agent)) envoyerPushArriveeBO(pointage).catch(() => {});
+  envoyerPushPointageAdmin(pointage).catch(e => console.error('Push pointage admin :', e.message));
 
   res.json({
     ok: true, type, retard, photo: photoData,
@@ -878,29 +878,54 @@ function estAgentBO(agent) {
   return agent.service === 'Back Office' || (!agent.service && (agent.poste || '').includes('Back Office'));
 }
 
-async function envoyerPushArriveeBO(pointage) {
-  if (!VAPID_PUBLIC || !VAPID_PRIVATE) return;
+// Envoie une notification à tous les appareils admin abonnés ; renvoie le bilan (utile pour le test)
+async function envoyerPushAdmin(payloadObj) {
+  const bilan = { abonnes: 0, envoyes: 0, erreurs: [] };
+  if (!VAPID_PUBLIC || !VAPID_PRIVATE) { bilan.erreurs.push('VAPID non configuré'); return bilan; }
   const { rows: subs } = await pool.query(
     'SELECT id, subscription FROM push_subscriptions WHERE agent_id = $1', [ADMIN_PUSH_ID]
   );
-  if (!subs.length) return;
-  const nom = pointage.nom_complet || `${pointage.prenom} ${pointage.nom}`;
-  const payload = JSON.stringify({
-    title: pointage.retard ? '⚠️ Arrivée en retard — Back Office' : '✅ Arrivée — Back Office',
-    body: `${nom} a badgé à ${pointage.heure}` + (pointage.retard ? ' (retard)' : ''),
-    tag: 'arrivee-' + pointage.agentId,
-    url: '/admin'
-  });
+  bilan.abonnes = subs.length;
+  const payload = JSON.stringify(payloadObj);
   for (const sub of subs) {
     try {
       await webpush.sendNotification(sub.subscription, payload);
+      bilan.envoyes++;
     } catch (e) {
+      console.error('Push admin échoué :', e.statusCode, e.body || e.message);
+      bilan.erreurs.push(`${e.statusCode || ''} ${e.body || e.message}`.trim());
       if (e.statusCode === 410 || e.statusCode === 404) {
         await pool.query('DELETE FROM push_subscriptions WHERE id = $1', [sub.id]);
       }
     }
   }
+  return bilan;
 }
+
+// Tous les pointages (arrivées et départs, tous services), comme les bannières de la page admin
+async function envoyerPushPointageAdmin(pointage) {
+  const nom = pointage.nom_complet || `${pointage.prenom} ${pointage.nom}`;
+  const entree = pointage.type === 'entree';
+  const service = pointage.service || 'Agent';
+  await envoyerPushAdmin({
+    title: entree
+      ? (pointage.retard ? `⚠️ Arrivée en retard — ${service}` : `🟢 Arrivée — ${service}`)
+      : `🔴 Départ — ${service}`,
+    body: `${nom} a badgé à ${pointage.heure}` + (pointage.retard ? ' (retard)' : ''),
+    tag: 'pointage-' + pointage.id,
+    url: '/admin'
+  });
+}
+
+app.post('/api/admin/push/test', requireAuth, requireAdmin, async (req, res) => {
+  const bilan = await envoyerPushAdmin({
+    title: '🔔 Notification de test',
+    body: 'Les notifications de pointage sont bien actives sur cet appareil.',
+    tag: 'test-' + Date.now(),
+    url: '/admin'
+  });
+  res.json(bilan);
+});
 
 app.post('/api/admin/push/subscribe', requireAuth, requireAdmin, async (req, res) => {
   const { subscription } = req.body;
