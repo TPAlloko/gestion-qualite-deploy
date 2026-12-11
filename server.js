@@ -862,7 +862,7 @@ async function envoyerPushDemande(demande) {
   });
   for (const sub of subs) {
     try {
-      await webpush.sendNotification(sub.subscription, payload);
+      await webpush.sendNotification(sub.subscription, payload, { urgency: 'high', TTL: 3600 });
     } catch (e) {
       if (e.statusCode === 410 || e.statusCode === 404) {
         await pool.query('DELETE FROM push_subscriptions WHERE id = $1', [sub.id]);
@@ -889,7 +889,7 @@ async function envoyerPushAdmin(payloadObj) {
   const payload = JSON.stringify(payloadObj);
   for (const sub of subs) {
     try {
-      await webpush.sendNotification(sub.subscription, payload);
+      await webpush.sendNotification(sub.subscription, payload, { urgency: 'high', TTL: 3600 });
       bilan.envoyes++;
     } catch (e) {
       console.error('Push admin échoué :', e.statusCode, e.body || e.message);
